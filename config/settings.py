@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     environment: str = "development"
     trading_mode: str = "paper"
     starting_balance: float = 1000.0
+    solana_rpc_url: str = "https://api.mainnet-beta.solana.com"
 
     model_config = SettingsConfigDict(
         env_file=".env",
