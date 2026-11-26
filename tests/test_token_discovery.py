@@ -83,3 +83,30 @@ def test_normalize_pair_returns_expected_fields():
     assert result["liquidity_usd"] == 50000
     assert result["volume_24h_usd"] == 10000
     assert result["discovery_status"] == "requires_risk_assessment"
+
+def test_agent_initializes_default_timeout():
+    agent = TokenDiscoveryAgent()
+    assert agent.timeout == 15.0
+
+
+def test_agent_accepts_custom_timeout():
+    agent = TokenDiscoveryAgent(timeout=5.0)
+    assert agent.timeout == 5.0
+
+def test_normalize_pair_includes_quote_address():
+    pair = {
+    "chainId": "solana",
+    "baseToken": {
+    "address": "TOKEN123",
+    "symbol": "EXAMPLE",
+    },
+    "quoteToken": {
+    "address": "USDC_ADDRESS",
+    "symbol": "USDC",
+    },
+    "liquidity": {"usd": 50000},
+    }
+
+    result = TokenDiscoveryAgent.normalize_pair(pair)
+
+    assert result["quote_address"] == "USDC_ADDRESS"

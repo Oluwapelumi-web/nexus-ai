@@ -15,7 +15,7 @@ class TokenDiscoveryAgent:
 
     def __init__(self, timeout: float = TIMEOUT):
         self.timeout = timeout
-    
+
     def _get(self, endpoint: str) -> Any:
         try:
             response = httpx.get(
@@ -29,15 +29,15 @@ class TokenDiscoveryAgent:
             raise TokenDiscoveryError(
                 f"Market data request failed: {exc}"
             ) from exc
-    
+
     def get_latest_solana_profiles(self) -> list[dict]:
         data = self._get("/token-profiles/latest/v1")
-    
+
         if not isinstance(data, list):
             raise TokenDiscoveryError(
                 "Unexpected token profile response."
             )
-    
+
         return [
             item
             for item in data
@@ -46,33 +46,33 @@ class TokenDiscoveryAgent:
             and isinstance(item.get("tokenAddress"), str)
             and item["tokenAddress"].strip()
         ]
-    
+
     def get_token_pairs(self, addresses: list[str]) -> list[dict]:
         results = []
-    
+
         for start in range(0, len(addresses), MAX_TOKENS_PER_REQUEST):
             batch = addresses[start:start + MAX_TOKENS_PER_REQUEST]
             endpoint = f"/tokens/v1/{CHAIN}/" + ",".join(batch)
-    
+
             data = self._get(endpoint)
-    
+
             if not isinstance(data, list):
                 raise TokenDiscoveryError(
                     "Unexpected token pair response."
                 )
-    
+
             results.extend(
                 item for item in data if isinstance(item, dict)
             )
-    
+
         return results
-    
+
     @staticmethod
     def validate_pair(pair: dict) -> bool:
         base = pair.get("baseToken")
         quote = pair.get("quoteToken")
         liquidity = pair.get("liquidity")
-    
+
         return (
             pair.get("chainId") == CHAIN
             and isinstance(base, dict)
@@ -81,14 +81,14 @@ class TokenDiscoveryAgent:
             and bool(base.get("symbol"))
             and isinstance(liquidity, dict)
         )
-    
+
     @staticmethod
     def normalize_pair(pair: dict) -> dict:
         base = pair["baseToken"]
         quote = pair["quoteToken"]
         liquidity = pair.get("liquidity") or {}
         volume = pair.get("volume") or {}
-    
+
         return {
             "chain": pair.get("chainId"),
             "dex": pair.get("dexId"),
@@ -97,6 +97,7 @@ class TokenDiscoveryAgent:
             "token_name": base.get("name"),
             "token_symbol": base.get("symbol"),
             "quote_symbol": quote.get("symbol"),
+            "quote_address": quote.get("address"),
             "price_usd": pair.get("priceUsd"),
             "liquidity_usd": liquidity.get("usd"),
             "volume_24h_usd": volume.get("h24"),
@@ -105,18 +106,18 @@ class TokenDiscoveryAgent:
             "source_url": pair.get("url"),
             "discovery_status": "requires_risk_assessment",
         }
-    
+
     def discover(self) -> list[dict]:
         profiles = self.get_latest_solana_profiles()
-    
+
         addresses = list(
             dict.fromkeys(
                 profile["tokenAddress"] for profile in profiles
             )
         )
-    
+
         pairs = self.get_token_pairs(addresses)
-    
+
         return [
             self.normalize_pair(pair)
             for pair in pairs
