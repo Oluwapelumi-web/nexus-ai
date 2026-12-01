@@ -26,22 +26,54 @@ async def handle(client, update):
     raw = message.get("text", "").strip()
     command = raw.split()[0].split("@")[0].lower() if raw else ""
 
-    if command == "/start":
+    if command in ("/start", "/about"):
         text = (
-            "Welcome to NEXUS AI!\n\n"
-            "Telegram connection: active\n"
+            "WELCOME TO NEXUS AI\n"
+            "Multi-Agent Cryptocurrency Intelligence Platform\n\n"
+            "NEXUS AI is being developed to research cryptocurrency markets, discover tokens, analyse market conditions, study public wallet activity, identify potential arbitrage opportunities and manage trading risk.\n\n"
+            "OUR EIGHT CORE AGENTS\n\n"
+            "1. SCOUT - Token Discovery\n"
+            "2. ANALYST - Market Analysis\n"
+            "3. Wallet Intelligence - Public wallet activity research\n"
+            "4. Arbitrage Engine - Potential cross-market price differences\n"
+            "5. Strategy Lab - Trading strategy development\n"
+            "6. RISK - Risk assessment and trade approval controls\n"
+            "7. EXECUTOR - Controlled trade execution\n"
+            "8. LOGGER - Performance monitoring and auditing\n\n"
+            "HOW IT WORKS\n"
+            "The agents are designed to work through one central NEXUS engine. Telegram provides interaction and notifications. A web dashboard is planned for monitoring and management.\n\n"
+            "CURRENT STATUS\n"
+            "Token Discovery: implemented\n"
+            "Market Analyst: implemented\n"
+            "Wallet Intelligence: initial version implemented\n"
+            "Telegram connection: operational\n"
+            "Arbitrage Engine: under development\n"
+            "Other agents and dashboard: planned or under development\n\n"
+            "SAFETY\n"
             "Trading mode: PAPER\n"
-            "Live trading: DISABLED\n\n"
-            "Send /help for commands."
+            "Live trading: DISABLED\n"
+            "Telegram trade execution: NOT ENABLED\n\n"
+            "NEXUS AI is actively being developed and tested. Planned features are not necessarily operational.\n\n"
+            "Send /help to see available commands."
         )
     elif command == "/help":
-        text = (
-            "NEXUS AI - Available commands\n\n"
-            "/start - Start NEXUS\n"
-            "/help - Show help\n\n"
-            "More commands will be connected as NEXUS develops. "
-            "Trading is not enabled through Telegram."
-        )
+      text = (
+          "NEXUS AI - COMMAND CENTRE\n\n"
+          "AVAILABLE COMMANDS\n\n"
+          "/start - Introduce NEXUS AI\n"
+          "/about - Learn about NEXUS AI\n"
+          "/help - Display this help menu\n\n"
+          "ABOUT NEXUS\n"
+          "NEXUS is an AI-powered crypto market "
+          "intelligence and trading research project.\n\n"
+          "CURRENT STATUS\n"
+          "Development and testing are ongoing.\n"
+          "Paper trading mode is active.\n"
+          "Live trading is disabled.\n\n"
+          "More commands will become available "
+          "as development progresses.\n\n"
+          "Stay tuned for updates!"
+      )
     else:
         text = "NEXUS received your message. That command is not connected yet. Send /help."
 
