@@ -110,3 +110,5 @@ wcwidth==0.9.4
 webcolors==25.10.0
 webencodings==0.6.1
 websocket-client==1.9.2
+streamlit==1.67.0
+websockets==17.4

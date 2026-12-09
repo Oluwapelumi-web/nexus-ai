@@ -1,0 +1,62 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Inter:wght@400;500;600;700;800&display=swap');
+:root {
+font-family: 'Inter', sans-serif;
+color: #e6edf5;
+background: #080d14;
+font-synthesis: none;
+text-rendering: optimizeLegibility;
+-webkit-font-smoothing: antialiased;
+-moz-osx-font-smoothing: grayscale;
+font-optical-sizing: auto;
+font-weight: 400;
+--bg: #080d14;
+--panel: #0d1520;
+--panel-2: #111c29;
+--border: #1c2a3a;
+--muted: #8292a6;
+--text: #e6edf5;
+--green: #20c997;
+--red: #f06475;
+--blue: #38a9ff;
+--mono: 'DM Mono', monospace;
+}
+* {
+box-sizing: border-box;
+}
+html, body, #root {
+margin: 0;
+width: 100%;
+min-width: 320px;
+min-height: 100%;
+}
+body {
+min-height: 100vh;
+background: var(--bg);
+}
+button, input, select {
+font: inherit;
+}
+button {
+cursor: pointer;
+}
+button:focus-visible, input:focus-visible, select:focus-visible {
+outline: 2px solid var(--blue);
+outline-offset: 2px;
+}
+::selection {
+background: #245b82;
+color: white;
+}
+::-webkit-scrollbar {
+width: 7px;
+height: 7px;
+}
+::-webkit-scrollbar-thumb {
+background: #26384b;
+border-radius: 8px;
+}
+@media (max-width: 700px) {
+body {
+overflow-x: hidden;
+}
+}
