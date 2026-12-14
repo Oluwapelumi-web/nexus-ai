@@ -13,7 +13,19 @@ TOKEN = "CentralEnginePortfolioToken"
 
 class FakeDiscovery:
     def discover(self):
-        return [{"token_address": TOKEN, "token_symbol": "TEST"}]
+        return [{
+            "chain": "solana",
+            "token_address": TOKEN,
+            "token_symbol": "TEST",
+            "price_usd": 1.0,
+            "liquidity_usd": 50000.0,
+            "volume_24h_usd": 30000.0,
+            "price_change_1h_pct": 8.0,
+            "price_change_6h_pct": 15.0,
+            "price_change_24h_pct": 40.0,
+            "buys_1h": 120,
+            "sells_1h": 60,
+        }]
 
 
 class FakeAnalyst:
@@ -38,7 +50,7 @@ class FakeStrategy:
 
 
 class FakeSafety:
-    def inspect(self, token_address):
+    def inspect(self, token_address, pool_inventory=None):
         return {
             "token_address": token_address,
             "checked_at": NOW.isoformat(),
@@ -160,6 +172,10 @@ def test_engine_opens_position_through_portfolio_manager(tmp_path):
     assert report["executed_count"] == 1
     assert report["blocked_count"] == 0
     assert report["results"][0]["status"] == "PAPER_EXECUTED"
+    assert report["cycle_type"] == "paper_trading"
+    assert report["agent_activity"]["strategy_lab"]["cycle_id"] == report["cycle_id"]
+    assert report["agent_activity"]["risk_command"]["state"] == "COMPLETED"
+    assert report["agent_activity"]["trade_executor"]["state"] == "COMPLETED"
 
     portfolio = executor.get_portfolio()
     assert portfolio["open_position_count"] == 1
@@ -173,6 +189,9 @@ def test_engine_opens_position_through_portfolio_manager(tmp_path):
     history = executor.get_trade_history()
     assert len(history) == 1
     assert history[0]["side"] == "BUY"
+    assert history[0]["cycle_id"] == report["cycle_id"]
+    assert history[0]["originating_cycle_id"] == report["cycle_id"]
+    assert position["cycle_id"] == report["cycle_id"]
 
     assert report["live_execution_enabled"] is False
 
@@ -200,6 +219,36 @@ def test_position_and_trade_history_survive_manager_restart(tmp_path):
     assert restored_position["exit_plan"]["stop_loss_pct"] == 12
     assert restored_executor.cash_balance_usd == pytest.approx(original_cash)
     assert len(restored_executor.get_trade_history()) == 1
+    restored_engine = CentralEngine(
+        executor=restored_executor, portfolio_manager=restored_manager,
+    )
+    retained = restored_engine.last_report
+    assert retained["cycle_type"] == "paper_trading"
+    assert retained["executed_count"] == 1
+    assert retained["audit"]["live_execution_enabled"] is False
+
+
+def test_cycle_report_store_keeps_intelligence_and_paper_records_separate(tmp_path):
+    executor = PaperTradeExecutor(starting_balance_usd=1000.0)
+    manager = PortfolioManager(
+        executor=executor, database_path=str(tmp_path / "reports.sqlite3"),
+    )
+    manager.save_cycle_report({
+        "cycle_id": "intelligence-1", "cycle_type": "intelligence_only",
+        "started_at": NOW.isoformat(), "finished_at": NOW.isoformat(),
+        "trading_executed": False,
+    })
+    manager.save_cycle_report({
+        "cycle_id": "paper-1", "cycle_type": "paper_trading",
+        "started_at": NOW.isoformat(), "finished_at": NOW.isoformat(),
+        "executed_count": 1,
+    })
+
+    assert manager.get_latest_cycle_report("intelligence_only")["cycle_id"] == "intelligence-1"
+    assert manager.get_latest_cycle_report("paper_trading")["cycle_id"] == "paper-1"
+    assert {item["cycle_type"] for item in manager.get_cycle_reports()} == {
+        "intelligence_only", "paper_trading",
+    }
 
 
 def test_missing_existing_position_quote_blocks_new_risk_evaluation(tmp_path):

@@ -162,6 +162,25 @@ class PerformanceAuditor:
             portfolio.get("cash_balance_usd"),
             "portfolio.cash_balance_usd",
         )
+        baseline_adjustments = portfolio.get("baseline_adjustments", [])
+        if not isinstance(baseline_adjustments, list):
+            raise PerformanceAuditorError(
+                "Portfolio baseline_adjustments must be a list."
+            )
+        net_baseline_adjustment = 0.0
+        for index, adjustment in enumerate(baseline_adjustments):
+            if not isinstance(adjustment, dict):
+                errors.append(f"Baseline adjustment {index} is not a dictionary.")
+                continue
+            delta = self._number(
+                adjustment.get("delta_usd"),
+                f"baseline_adjustments[{index}].delta_usd",
+            )
+            net_baseline_adjustment += delta
+            if adjustment.get("treated_as_trading_pnl") is True or adjustment.get("treated_as_deposit") is True:
+                errors.append(
+                    f"Baseline adjustment {index} must not be treated as trading P&L or deposit."
+                )
 
         if starting_balance <= 0 or reported_cash < 0:
             errors.append("Portfolio starting balance or cash is invalid.")
@@ -735,7 +754,12 @@ class PerformanceAuditor:
                 "strategy_attribution_available": (
                     strategy_attribution_available
                 ),
+                "baseline_adjustment_count": len(baseline_adjustments),
+                "net_baseline_adjustment_usd": self._money(
+                    net_baseline_adjustment
+                ),
             },
+            "baseline_adjustments": deepcopy(baseline_adjustments),
             "open_positions": open_position_reports,
             "completed_trades": [
                 {

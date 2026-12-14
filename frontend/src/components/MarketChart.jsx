@@ -14,28 +14,28 @@ function MarketChart({ candles = [] }) {
       width: container.clientWidth,
       height: 320,
       layout: {
-        background: { color: '#101925' },
+        background: { color: '#111613' },
         textColor: '#9aabc0',
       },
       grid: {
-        vertLines: { color: '#1b2937' },
-        horzLines: { color: '#1b2937' },
+        vertLines: { color: '#202a23' },
+        horzLines: { color: '#202a23' },
       },
       rightPriceScale: {
-        borderColor: '#263346',
+        borderColor: '#29332d',
       },
       timeScale: {
-        borderColor: '#263346',
+        borderColor: '#29332d',
         timeVisible: true,
       },
     })
 
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: '#26a69a',
-      downColor: '#ef5350',
+      upColor: '#48d7c0',
+      downColor: '#f0787e',
       borderVisible: false,
-      wickUpColor: '#26a69a',
-      wickDownColor: '#ef5350',
+      wickUpColor: '#48d7c0',
+      wickDownColor: '#f0787e',
     })
 
     chartRef.current = chart
@@ -58,7 +58,11 @@ function MarketChart({ candles = [] }) {
   }, [])
 
   useEffect(() => {
-    if (!seriesRef.current || candles.length === 0) return
+    if (!seriesRef.current) return
+    if (candles.length === 0) {
+      seriesRef.current.setData([])
+      return
+    }
 
     seriesRef.current.setData(candles)
     chartRef.current?.timeScale().fitContent()
@@ -79,7 +83,7 @@ function MarketChart({ candles = [] }) {
             pointerEvents: 'none',
           }}
         >
-          Waiting for live Binance candles...
+          No candle history is available for this interval.
         </div>
       )}
     </div>

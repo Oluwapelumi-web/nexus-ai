@@ -5,6 +5,8 @@ from math import floor, isfinite
 from typing import Any
 from uuid import uuid4
 
+from config.settings import settings
+
 
 class TradeExecutorError(Exception):
     """Raised when a paper execution request is invalid."""
@@ -59,10 +61,12 @@ class PaperTradeExecutor:
 
     def __init__(
         self,
-        starting_balance_usd: float = 1000.0,
+        starting_balance_usd: float | None = None,
         config: TradeExecutorConfig | None = None,
     ):
         self.config = config or TradeExecutorConfig()
+        if starting_balance_usd is None:
+            starting_balance_usd = settings.paper_starting_balance
         self.starting_balance_usd = self._number(
             starting_balance_usd,
             "starting_balance_usd",
@@ -78,6 +82,77 @@ class PaperTradeExecutor:
         self.orders: dict[str, dict] = {}
         self.trades: list[dict] = []
         self.idempotency_records: dict[str, dict] = {}
+        self.baseline_adjustments: list[dict] = []
+
+    def reconcile_starting_balance(
+        self,
+        target_starting_balance_usd: float,
+        *,
+        now: datetime | None = None,
+    ) -> dict | None:
+        """
+        Reconcile the paper account baseline to the configured starting balance.
+
+        Empty accounts are reconciled directly. Active accounts with financial
+        history preserve all trades, positions, and P&L while adjusting cash
+        by the baseline delta and recording an explicit non-P&L audit entry.
+        """
+        target_starting = self._number(
+            target_starting_balance_usd,
+            "target_starting_balance_usd",
+        )
+        if target_starting <= 0:
+            raise TradeExecutorError("Starting balance must be positive.")
+
+        current_starting = self.starting_balance_usd
+        if abs(target_starting - current_starting) <= 1e-9:
+            return None
+
+        now = self._timestamp(
+            now or datetime.now(timezone.utc),
+            "now",
+        )
+        has_activity = bool(
+            self.positions
+            or self.orders
+            or self.trades
+            or self.idempotency_records
+            or abs(self.cash_balance_usd - current_starting) > 1e-9
+        )
+
+        delta = target_starting - current_starting
+        new_cash = self.cash_balance_usd + delta
+        if new_cash < 0:
+            raise TradeExecutorError(
+                "Configured starting balance would reduce cash balance below zero for an active account."
+            )
+
+        adjustment = {
+            "adjustment_id": str(uuid4()),
+            "adjustment_type": (
+                "ACTIVE_ACCOUNT_BASELINE_ADJUSTMENT"
+                if has_activity
+                else "EMPTY_ACCOUNT_RECONCILIATION"
+            ),
+            "previous_starting_balance_usd": current_starting,
+            "new_starting_balance_usd": target_starting,
+            "delta_usd": round(delta, 8),
+            "previous_cash_balance_usd": round(self.cash_balance_usd, 8),
+            "new_cash_balance_usd": round(new_cash, 8),
+            "recorded_at": now.isoformat(),
+            "reason": (
+                "Adjusted baseline for active paper account while preserving financial history."
+                if has_activity
+                else "Reconciled empty paper account to configured PAPER_STARTING_BALANCE."
+            ),
+            "treated_as_trading_pnl": False,
+            "treated_as_deposit": False,
+        }
+
+        self.starting_balance_usd = target_starting
+        self.cash_balance_usd = new_cash
+        self.baseline_adjustments.append(adjustment)
+        return deepcopy(adjustment)
 
     @staticmethod
     def _number(value: Any, field: str) -> float:
@@ -267,6 +342,7 @@ class PaperTradeExecutor:
         market_snapshot: dict,
         idempotency_key: str,
         now: datetime | None = None,
+        cycle_id: str | None = None,
     ) -> dict:
         risk = self._require_dict(
             risk_approval, "Risk approval"
@@ -275,6 +351,9 @@ class PaperTradeExecutor:
             market_snapshot, "Market snapshot"
         )
         key = self._require_key(idempotency_key)
+        if cycle_id is not None and (not isinstance(cycle_id, str) or not cycle_id.strip()):
+            raise TradeExecutorError("Cycle ID must be a non-empty string when provided.")
+        cycle_id = cycle_id.strip() if isinstance(cycle_id, str) else None
         now = self._timestamp(
             now or datetime.now(timezone.utc),
             "now",
@@ -383,6 +462,7 @@ class PaperTradeExecutor:
             "status": "OPEN",
             "opened_at": now.isoformat(),
             "mode": self.MODE,
+            "cycle_id": cycle_id,
         }
 
         self.positions[position_id] = opened_position
@@ -404,6 +484,8 @@ class PaperTradeExecutor:
             "total_cost_usd": total_cost,
             "filled_at": now.isoformat(),
             "mode": self.MODE,
+            "cycle_id": cycle_id,
+            "originating_cycle_id": cycle_id,
         }
 
         self.orders[order_id] = order
@@ -433,11 +515,15 @@ class PaperTradeExecutor:
         market_snapshot: dict,
         idempotency_key: str,
         now: datetime | None = None,
+        cycle_id: str | None = None,
     ) -> dict:
         market = self._require_dict(
             market_snapshot, "Market snapshot"
         )
         key = self._require_key(idempotency_key)
+        if cycle_id is not None and (not isinstance(cycle_id, str) or not cycle_id.strip()):
+            raise TradeExecutorError("Cycle ID must be a non-empty string when provided.")
+        cycle_id = cycle_id.strip() if isinstance(cycle_id, str) else None
         now = self._timestamp(
             now or datetime.now(timezone.utc),
             "now",
@@ -509,6 +595,8 @@ class PaperTradeExecutor:
         position["exit_network_fee_usd"] = network_fee
         position["net_exit_proceeds_usd"] = net_proceeds
         position["realized_pnl_usd"] = pnl
+        if cycle_id is not None:
+            position["closed_by_cycle_id"] = cycle_id
 
         order = {
             "order_id": order_id,
@@ -528,6 +616,8 @@ class PaperTradeExecutor:
             "slippage_pct": slippage,
             "filled_at": now.isoformat(),
             "mode": self.MODE,
+            "cycle_id": cycle_id,
+            "originating_cycle_id": position.get("cycle_id"),
         }
 
         self.orders[order_id] = order
@@ -572,6 +662,16 @@ class PaperTradeExecutor:
                 if trade["side"] == "SELL"
             ),
             "order_count": len(self.orders),
+            "baseline_adjustments": deepcopy(self.baseline_adjustments),
+            "baseline_adjustment_count": len(self.baseline_adjustments),
+            "net_baseline_adjustment_usd": round(
+                sum(
+                    item.get("delta_usd", 0.0)
+                    for item in self.baseline_adjustments
+                    if isinstance(item, dict)
+                ),
+                8,
+            ),
         }
 
     def get_trade_history(self) -> list[dict]:
@@ -627,6 +727,7 @@ class PaperTradeExecutor:
             "orders": deepcopy(self.orders),
             "trades": deepcopy(self.trades),
             "idempotency_records": deepcopy(self.idempotency_records),
+            "baseline_adjustments": deepcopy(self.baseline_adjustments),
         }
 
     def restore_state(self, state: dict) -> None:
@@ -650,11 +751,28 @@ class PaperTradeExecutor:
         orders = state.get("orders")
         trades = state.get("trades")
         idempotency_records = state.get("idempotency_records")
+        baseline_adjustments = state.get("baseline_adjustments", [])
 
         if not all(isinstance(item, dict) for item in (
             positions, orders, idempotency_records
-        )) or not isinstance(trades, list):
+        )) or not isinstance(trades, list) or not isinstance(baseline_adjustments, list):
             raise TradeExecutorError("Persisted account records are invalid.")
+
+        for adjustment in baseline_adjustments:
+            if not isinstance(adjustment, dict):
+                raise TradeExecutorError("Invalid persisted baseline adjustment record.")
+            self._number(
+                adjustment.get("previous_starting_balance_usd"),
+                "baseline_adjustment.previous_starting_balance_usd",
+            )
+            self._number(
+                adjustment.get("new_starting_balance_usd"),
+                "baseline_adjustment.new_starting_balance_usd",
+            )
+            self._number(
+                adjustment.get("delta_usd"),
+                "baseline_adjustment.delta_usd",
+            )
 
         restored_idempotency = {}
         for key, record in idempotency_records.items():
@@ -677,3 +795,4 @@ class PaperTradeExecutor:
         self.orders = deepcopy(orders)
         self.trades = deepcopy(trades)
         self.idempotency_records = restored_idempotency
+        self.baseline_adjustments = deepcopy(baseline_adjustments)

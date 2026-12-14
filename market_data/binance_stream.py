@@ -152,12 +152,17 @@ class BinanceStreamClient:
 
     async def stop(self):
         self._stop_event.set()
-
-        if self._connection is not None:
-            await self._connection.close()
-
         if self._task is not None:
-            await self._task
+            # A task can still be inside WebSocket DNS/TCP/TLS setup, before
+            # ``_connection`` is assigned. Also, waiting for a WebSocket close
+            # handshake before cancelling can stall shutdown on a dead peer.
+            # Cancellation unwinds the connection context and closes it.
+            task = self._task
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
         self._connected = False
         self._task = None

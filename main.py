@@ -1,13 +1,21 @@
 import asyncio
 from contextlib import asynccontextmanager
+import threading
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from api.owner import auth_router, owner_router
+from api.owner_auth import OwnerDeviceStore
+from api.customer import router as customer_router
+from api.customer_accounts import CustomerAccountStore, CustomerPortfolioRegistry
+from api.read_only import router as read_only_api_router
 from agents.central_engine import CentralEngine
 from agents.portfolio_manager import PortfolioManager
 from agents.trade_executor import PaperTradeExecutor
 from config.settings import settings
 from market_data.binance_stream import BinanceStreamClient
+from market_data.service import MarketDataService
+from market_data.jupiter_quotes import JupiterPaperQuoteProvider, JupiterSwapQuoteClient
 
 
 class MarketStreamHub:
@@ -54,7 +62,7 @@ class MarketStreamHub:
 async def lifespan(app: FastAPI):
     # One executor instance is shared by the manager and central engine.
     executor = PaperTradeExecutor(
-        starting_balance_usd=settings.starting_balance,
+        starting_balance_usd=settings.paper_starting_balance,
     )
 
     portfolio_manager = PortfolioManager(
@@ -65,6 +73,9 @@ async def lifespan(app: FastAPI):
     central_engine = CentralEngine(
         executor=executor,
         portfolio_manager=portfolio_manager,
+    )
+    customer_quote_provider = JupiterPaperQuoteProvider(
+        JupiterSwapQuoteClient(api_key=settings.jupiter_api_key),
     )
 
     hub = MarketStreamHub()
@@ -83,13 +94,28 @@ async def lifespan(app: FastAPI):
     app.state.paper_executor = executor
     app.state.portfolio_manager = portfolio_manager
     app.state.central_engine = central_engine
+    app.state.customer_accounts = CustomerAccountStore()
+    app.state.customer_portfolios = CustomerPortfolioRegistry()
+    app.state.owner_device_store = OwnerDeviceStore()
+    app.state.customer_market_snapshot_provider = customer_quote_provider.market_snapshot
+    app.state.customer_execution_quote_provider = customer_quote_provider.execution_quote
+    app.state.customer_portfolio_quote_provider = customer_quote_provider.portfolio_quote
+    app.state.market_data_service = MarketDataService()
+    app.state.intelligence_cycle_request_lock = asyncio.Lock()
+    app.state.paper_cycle_progress_lock = threading.Lock()
 
     await stream.start()
 
     try:
         yield
     finally:
+        for task_prefix in ("intelligence_cycle", "paper_cycle"):
+            cycle_done = getattr(app.state, f"{task_prefix}_done", None)
+            cycle_thread = getattr(app.state, f"{task_prefix}_thread", None)
+            if cycle_done is not None and cycle_thread is not None and not cycle_done.is_set():
+                await cycle_done.wait()
         await stream.stop()
+        await app.state.market_data_service.close()
 
 
 app = FastAPI(
@@ -99,7 +125,10 @@ app = FastAPI(
     description="NEXUS Autonomous Crypto Trading Intelligence",
 )
 
-
+app.include_router(read_only_api_router)
+app.include_router(auth_router)
+app.include_router(owner_router)
+app.include_router(customer_router)
 @app.get("/")
 def home():
     return {
@@ -114,7 +143,7 @@ def home():
 def health():
     return {
         "status": "healthy",
-        "trading_mode": "paper",
+        "trading_mode": settings.trading_mode,
         "live_trading_enabled": False,
     }
 

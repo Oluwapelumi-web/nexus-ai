@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +16,12 @@ from agents.trade_executor import PaperTradeExecutor
 
 class PortfolioManagerError(Exception):
     """Raised when portfolio management or persistence fails."""
+
+
+def _report_json_default(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Unsupported cycle report value: {type(value).__name__}")
 
 
 class PortfolioManager:
@@ -37,9 +46,28 @@ class PortfolioManager:
         self.max_quote_age_seconds = float(max_quote_age_seconds)
         self.daily_baselines = {}
 
-        Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
+        database = Path(self.database_path)
+        database.parent.mkdir(parents=True, exist_ok=True)
+        self._secure_database_file(database)
         self._initialize_database()
         self._restore()
+
+    @staticmethod
+    def _secure_database_file(path: Path) -> None:
+        """Keep persisted paper balances and trades private and reject symlinks."""
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise PortfolioManagerError(
+                "Paper database must be a regular file with safe permissions."
+            ) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise PortfolioManagerError("Paper database path must be a regular file.")
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
 
     def _connect(self):
         return sqlite3.connect(self.database_path, timeout=10)
@@ -53,6 +81,153 @@ class PortfolioManager:
                     updated_at TEXT NOT NULL
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS cycle_reports (
+                    cycle_id TEXT PRIMARY KEY,
+                    cycle_type TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    report_json TEXT NOT NULL
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS paper_cycle_idempotency (
+                    key_digest TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+    @staticmethod
+    def _idempotency_digest(key: str) -> str:
+        if not isinstance(key, str) or not 16 <= len(key) <= 128:
+            raise PortfolioManagerError("A cycle idempotency key of 16 to 128 characters is required.")
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def get_cycle_id_for_idempotency_key(self, key: str) -> str | None:
+        digest = self._idempotency_digest(key)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT cycle_id FROM paper_cycle_idempotency WHERE key_digest = ?",
+                (digest,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def reserve_cycle_idempotency_key(self, key: str, cycle_id: str) -> None:
+        digest = self._idempotency_digest(key)
+        if not isinstance(cycle_id, str) or not cycle_id.strip():
+            raise PortfolioManagerError("A cycle ID is required for idempotency reservation.")
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT INTO paper_cycle_idempotency VALUES (?, ?, ?)",
+                    (digest, cycle_id.strip(), datetime.now(timezone.utc).isoformat()),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise PortfolioManagerError("Cycle idempotency key is already reserved.") from exc
+
+    def save_cycle_report(self, report: dict) -> None:
+        """Persist a completed intelligence or paper cycle report."""
+        if not isinstance(report, dict):
+            raise PortfolioManagerError("A cycle report is required.")
+        cycle_id = report.get("cycle_id")
+        cycle_type = report.get("cycle_type")
+        started_at = report.get("started_at")
+        finished_at = report.get("finished_at")
+        if not all(isinstance(value, str) and value for value in (
+            cycle_id, cycle_type, started_at, finished_at,
+        )):
+            raise PortfolioManagerError("Cycle report identity or timestamps are missing.")
+        if cycle_type not in {"intelligence_only", "paper_trading"}:
+            raise PortfolioManagerError("Unsupported cycle report type.")
+        try:
+            encoded = json.dumps(
+                report, allow_nan=False, separators=(",", ":"),
+                default=_report_json_default,
+            )
+        except (TypeError, ValueError) as exc:
+            raise PortfolioManagerError("Cycle report is not valid JSON data.") from exc
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO cycle_reports
+                   (cycle_id, cycle_type, started_at, finished_at, report_json)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(cycle_id) DO UPDATE SET
+                     cycle_type=excluded.cycle_type,
+                     started_at=excluded.started_at,
+                     finished_at=excluded.finished_at,
+                     report_json=excluded.report_json""",
+                (cycle_id, cycle_type, started_at, finished_at, encoded),
+            )
+            connection.execute(
+                """DELETE FROM cycle_reports WHERE cycle_id IN (
+                     SELECT cycle_id FROM cycle_reports WHERE cycle_type = ?
+                     ORDER BY finished_at DESC LIMIT -1 OFFSET 100
+                   )""",
+                (cycle_type,),
+            )
+
+    def get_latest_cycle_report(self, cycle_type: str) -> dict | None:
+        if cycle_type not in {"intelligence_only", "paper_trading"}:
+            raise PortfolioManagerError("Unsupported cycle report type.")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT report_json FROM cycle_reports WHERE cycle_type = ? "
+                "ORDER BY finished_at DESC LIMIT 1",
+                (cycle_type,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            report = json.loads(row[0])
+        except (TypeError, ValueError) as exc:
+            raise PortfolioManagerError("Stored cycle report is malformed.") from exc
+        if not isinstance(report, dict):
+            raise PortfolioManagerError("Stored cycle report is malformed.")
+        return report
+
+    def get_cycle_report(self, cycle_id: str) -> dict | None:
+        if not isinstance(cycle_id, str) or not cycle_id.strip():
+            raise PortfolioManagerError("A cycle ID is required.")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT report_json FROM cycle_reports WHERE cycle_id = ?",
+                (cycle_id.strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            report = json.loads(row[0])
+        except (TypeError, ValueError) as exc:
+            raise PortfolioManagerError("Stored cycle report is malformed.") from exc
+        if not isinstance(report, dict):
+            raise PortfolioManagerError("Stored cycle report is malformed.")
+        return report
+
+    def get_cycle_reports(self, *, cycle_type: str | None = None, limit: int = 100) -> list[dict]:
+        if cycle_type is not None and cycle_type not in {"intelligence_only", "paper_trading"}:
+            raise PortfolioManagerError("Unsupported cycle report type.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise PortfolioManagerError("Cycle report limit must be from 1 to 100.")
+        with self._connect() as connection:
+            if cycle_type is None:
+                rows = connection.execute(
+                    "SELECT report_json FROM cycle_reports ORDER BY finished_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT report_json FROM cycle_reports WHERE cycle_type = ? "
+                    "ORDER BY finished_at DESC LIMIT ?",
+                    (cycle_type, limit),
+                ).fetchall()
+        try:
+            reports = [json.loads(row[0]) for row in rows]
+        except (TypeError, ValueError) as exc:
+            raise PortfolioManagerError("Stored cycle history is malformed.") from exc
+        if any(not isinstance(report, dict) for report in reports):
+            raise PortfolioManagerError("Stored cycle history is malformed.")
+        return reports
 
     @staticmethod
     def _now(value=None):
@@ -104,7 +279,7 @@ class PortfolioManager:
     def _snapshot(self):
         return {
             "executor": self.executor.export_state(),
-            "daily_baselines": self.daily_baselines,
+            "daily_baselines": deepcopy(self.daily_baselines),
         }
 
     def _persist(self):
@@ -128,6 +303,10 @@ class PortfolioManager:
             )
 
     def _restore(self):
+        # Keep the boot-time configuration before restoring the persisted account.
+        # Empty accounts may follow a changed configured baseline; active accounts
+        # retain their persisted values until an owner explicitly adjusts them.
+        configured_starting_balance = self.executor.starting_balance_usd
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT state_json FROM paper_account WHERE id = 1"
@@ -153,6 +332,42 @@ class PortfolioManager:
                 "The database was left unchanged."
             ) from exc
 
+        if not self._has_financial_activity():
+            self._reconcile_baseline(configured_starting_balance, automatic_empty=True)
+
+    def _has_financial_activity(self) -> bool:
+        return bool(
+            self.executor.positions
+            or self.executor.orders
+            or self.executor.trades
+            or self.executor.idempotency_records
+            or abs(self.executor.cash_balance_usd - self.executor.starting_balance_usd) > 1e-9
+        )
+
+    def _reconcile_baseline(self, target: float, *, automatic_empty: bool) -> dict | None:
+        before = self._snapshot()
+        try:
+            adjustment = self.executor.reconcile_starting_balance(target)
+            if adjustment is None:
+                return None
+            if automatic_empty and adjustment["adjustment_type"] != "EMPTY_ACCOUNT_RECONCILIATION":
+                raise PortfolioManagerError("Automatic baseline reconciliation is limited to empty accounts.")
+            # Keep today's already-established daily P&L invariant when cash changes
+            # solely because the account baseline was explicitly adjusted.
+            today = datetime.now(timezone.utc).date().isoformat()
+            if today in self.daily_baselines:
+                self.daily_baselines[today] += adjustment["delta_usd"]
+            self._persist()
+            return adjustment
+        except Exception:
+            self.executor.restore_state(before["executor"])
+            self.daily_baselines = before["daily_baselines"]
+            raise
+
+    def adjust_configured_starting_balance(self, target: float) -> dict | None:
+        """Apply the configured balance to an active paper account with an audit record."""
+        return self._reconcile_baseline(target, automatic_empty=False)
+
     def open_position(
         self,
         risk_approval: dict,
@@ -161,6 +376,7 @@ class PortfolioManager:
         exit_plan: dict,
         strategy_id: str | None = None,
         now: datetime | None = None,
+        cycle_id: str | None = None,
     ) -> dict:
         """Open through the executor, attach exit rules, then persist atomically."""
         if not isinstance(exit_plan, dict):
@@ -187,6 +403,7 @@ class PortfolioManager:
                 market_snapshot=execution_quote,
                 idempotency_key=idempotency_key,
                 now=now,
+                cycle_id=cycle_id,
             )
             position_id = result["position"]["position_id"]
 
@@ -272,6 +489,7 @@ class PortfolioManager:
         self,
         market_quote_provider,
         now: datetime | None = None,
+        cycle_id: str | None = None,
     ) -> dict:
         """
         Check open positions and close triggered exits.
@@ -279,6 +497,7 @@ class PortfolioManager:
         The provider must return a fresh executor-compatible quote for each
         position. No quote or stale quote means no close.
         """
+        supplied_now = now is not None
         now = self._now(now)
         report = {
             "checked": 0,
@@ -299,8 +518,9 @@ class PortfolioManager:
 
             try:
                 quote = market_quote_provider(position)
-                price = self._validate_market_quote(position, quote, now)
-                reason = self._exit_reason(position, price, now)
+                quote_now = now if supplied_now else self._now()
+                price = self._validate_market_quote(position, quote, quote_now)
+                reason = self._exit_reason(position, price, quote_now)
 
                 if reason is None:
                     item.update({
@@ -323,7 +543,8 @@ class PortfolioManager:
                         idempotency_key=self._close_key(
                             position["position_id"], reason
                         ),
-                        now=now,
+                        now=quote_now,
+                        cycle_id=cycle_id,
                     )
                     self.executor.positions[position["position_id"]][
                         "exit_reason"
@@ -357,6 +578,7 @@ class PortfolioManager:
         now: datetime | None = None,
     ) -> dict:
         """Return cash and marked-to-market metrics without inventing prices."""
+        supplied_now = now is not None
         now = self._now(now)
         base = self.executor.get_portfolio()
         open_positions = base["open_positions"]
@@ -364,6 +586,7 @@ class PortfolioManager:
         market_values = {}
         unrealized_pnl = {}
         valuation_errors = []
+        successful_quote_times = []
 
         for position in open_positions:
             position_id = position["position_id"]
@@ -377,7 +600,13 @@ class PortfolioManager:
 
             try:
                 quote = market_quote_provider(position)
-                price = self._validate_market_quote(position, quote, now)
+                quote_now = now if supplied_now else self._now()
+                price = self._validate_market_quote(position, quote, quote_now)
+                retrieved_at = quote.get("retrieved_at") if isinstance(quote, dict) else None
+                if isinstance(retrieved_at, str):
+                    successful_quote_times.append(
+                        self._parse_time(retrieved_at, "quote.retrieved_at").isoformat()
+                    )
                 value = position["quantity"] * price
 
                 market_values[position_id] = value
@@ -417,4 +646,5 @@ class PortfolioManager:
             "valuation_errors": valuation_errors,
             "position_market_values_usd": market_values,
             "position_unrealized_pnl_usd": unrealized_pnl,
+            "latest_quote_retrieved_at": max(successful_quote_times) if successful_quote_times else None,
         }

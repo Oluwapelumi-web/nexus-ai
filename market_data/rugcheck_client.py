@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import math
+from urllib.parse import urlparse
 
 import httpx
 
@@ -11,6 +12,13 @@ class RugCheckAPIError(Exception):
 class RugCheckClient:
     BASE_URL = "https://api.rugcheck.xyz/v1"
     ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    REPORT_TIMESTAMP_FIELDS = (
+        "createdAt",
+        "updatedAt",
+        "lastUpdated",
+        "reportTimestamp",
+        "timestamp",
+    )
 
     def __init__(self, timeout: float = 12.0):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
@@ -42,7 +50,9 @@ class RugCheckClient:
 
     def get_token_report_summary(self, mint_address: str) -> dict:
         self._validate_mint(mint_address)
-        url = f"{self.BASE_URL}/tokens/{mint_address}/report/summary"
+        # The full report includes its mint identifier. The summary endpoint
+        # does not consistently echo one, so it cannot be identity-verified.
+        url = f"{self.BASE_URL}/tokens/{mint_address}/report"
 
         try:
             response = httpx.get(
@@ -60,8 +70,19 @@ class RugCheckClient:
         if not isinstance(payload, dict):
             raise RugCheckAPIError("RugCheck returned an invalid report.")
 
+        reported_mint = payload.get("mint")
+        if reported_mint != mint_address:
+            raise RugCheckAPIError(
+                "RugCheck report does not identify the requested mint."
+            )
+
         risks = payload.get("risks")
-        if risks is not None and not isinstance(risks, list):
+        if not isinstance(risks, list) or any(
+            not isinstance(risk, dict)
+            or not isinstance(risk.get("name"), str)
+            or not risk["name"].strip()
+            for risk in risks
+        ):
             raise RugCheckAPIError("RugCheck returned an invalid risks field.")
 
         locked_pct = payload.get("lpLockedPct")
@@ -76,9 +97,38 @@ class RugCheckClient:
                     "RugCheck returned an invalid lpLockedPct value."
                 )
 
+        for field in ("score", "score_normalised"):
+            value = payload.get(field)
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise RugCheckAPIError(
+                    f"RugCheck returned an invalid {field} value."
+                )
+
+        report_timestamp_field = next(
+            (field for field in self.REPORT_TIMESTAMP_FIELDS if field in payload),
+            None,
+        )
+        report_timestamp = (
+            payload[report_timestamp_field]
+            if report_timestamp_field is not None
+            else None
+        )
+        provider = urlparse(self.BASE_URL).hostname
+        retrieved_at = datetime.now(timezone.utc).isoformat()
+
         return {
             "source": "RugCheck",
+            "provider": provider,
+            "provider_url": self.BASE_URL,
             "mint_address": mint_address,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "retrieved_at": retrieved_at,
+            # Retain the old key for callers while making its meaning explicit.
+            "fetched_at": retrieved_at,
+            "report_timestamp": report_timestamp,
+            "report_timestamp_field": report_timestamp_field,
             "report": payload,
         }

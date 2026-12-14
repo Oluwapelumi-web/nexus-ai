@@ -9,6 +9,7 @@ from agents.performance_auditor import (
     PerformanceAuditorError,
 )
 from agents.trade_executor import PaperTradeExecutor
+from config.settings import settings
 
 
 NOW = datetime(2026, 12, 5, 22, 33, 43, tzinfo=timezone.utc)
@@ -59,11 +60,14 @@ def test_empty_executor_has_zero_performance():
     executor = PaperTradeExecutor()
     report = PerformanceAuditor().audit(executor, now=NOW)
 
+    assert settings.paper_starting_balance == 2000.0
     assert report["status"] == "COMPLETE"
     assert report["summary"]["completed_trades"] == 0
     assert report["summary"]["realized_pnl_usd"] == 0
     assert report["summary"]["win_rate_pct"] == 0
-    assert report["summary"]["total_equity_usd"] == 1000.0
+    assert report["summary"]["total_equity_usd"] == settings.paper_starting_balance
+    assert report["summary"]["baseline_adjustment_count"] == 0
+    assert report["summary"]["net_baseline_adjustment_usd"] == 0.0
 
 
 def test_open_position_is_valued_from_fresh_market_snapshot():
@@ -350,5 +354,38 @@ def test_open_position_ledger_mismatch_fails_integrity():
     assert report["status"] == "INTEGRITY_FAILED"
     assert any(
         "Open positions do not reconcile" in error
+        for error in report["data_integrity"]["errors"]
+    )
+
+
+def test_baseline_adjustment_preserves_realized_pnl_and_reconciles_cash():
+    executor, entry = make_executor()
+    close_res = close(executor, entry, 1.20)
+    realized = close_res["order"]["realized_pnl_usd"]
+
+    adjustment = executor.reconcile_starting_balance(2000.0, now=NOW)
+    assert adjustment["delta_usd"] == 1000.0
+    assert adjustment["treated_as_trading_pnl"] is False
+    assert adjustment["treated_as_deposit"] is False
+
+    report = PerformanceAuditor().audit(executor, now=NOW)
+    assert report["status"] == "COMPLETE"
+    assert report["data_integrity"]["passed"] is True
+    assert report["summary"]["starting_balance_usd"] == 2000.0
+    assert report["summary"]["realized_pnl_usd"] == pytest.approx(realized)
+    assert report["summary"]["baseline_adjustment_count"] == 1
+    assert report["summary"]["net_baseline_adjustment_usd"] == 1000.0
+    assert len(report["baseline_adjustments"]) == 1
+
+
+def test_baseline_adjustment_flagged_as_pnl_fails_integrity():
+    executor = PaperTradeExecutor(starting_balance_usd=1000.0)
+    executor.reconcile_starting_balance(2000.0, now=NOW)
+    executor.baseline_adjustments[0]["treated_as_trading_pnl"] = True
+
+    report = PerformanceAuditor().audit(executor, now=NOW)
+    assert report["status"] == "INTEGRITY_FAILED"
+    assert any(
+        "must not be treated as trading P&L" in error
         for error in report["data_integrity"]["errors"]
     )

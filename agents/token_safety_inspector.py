@@ -1,11 +1,14 @@
 from datetime import datetime, timezone
 import math
 from typing import Callable
+from urllib.parse import urlparse
 
 import httpx
 
 from config.settings import settings
 from market_data.rugcheck_client import RugCheckAPIError, RugCheckClient
+from market_data.raydium_cpmm import RaydiumCPMMResolver
+from market_data.solana_lp_holders import SolanaLPHolderVerifier
 
 
 class TokenSafetyInspectorError(Exception):
@@ -25,6 +28,12 @@ class TokenSafetyInspector:
         "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
     }
     TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    TOKEN_PROGRAM_BY_PARSED_NAME = {
+        "spl-token": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "spl-token-2022": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    }
+    # Extensions not on an explicit review list must not inherit a PASS.
+    REVIEWED_TOKEN_2022_EXTENSIONS = frozenset()
 
     def __init__(
         self,
@@ -33,12 +42,86 @@ class TokenSafetyInspector:
         honeypot_provider: Callable | None = None,
         timeout: float = 12.0,
         max_provider_age_seconds: int = 300,
+        raydium_cpmm_resolver=None,
+        lp_holder_verifier=None,
     ):
         self.rpc_url = rpc_url or settings.solana_rpc_url
         self.rugcheck = rugcheck_client or RugCheckClient(timeout=timeout)
         self.honeypot_provider = honeypot_provider
         self.timeout = timeout
         self.max_provider_age_seconds = max_provider_age_seconds
+        self.raydium_cpmm_resolver = (
+            raydium_cpmm_resolver or RaydiumCPMMResolver(
+                rpc_url=self.rpc_url, timeout=timeout
+            )
+        )
+        self.lp_holder_verifier = lp_holder_verifier or SolanaLPHolderVerifier(
+            rpc_url=self.rpc_url, timeout=timeout,
+        )
+
+    def _resolve_raydium_inventory(self, mint_address, pool_inventory):
+        results = []
+        pools = pool_inventory.get("pools") if isinstance(pool_inventory, dict) else None
+        if not isinstance(pools, list):
+            return results
+        for pool in pools:
+            if not isinstance(pool, dict) or str(pool.get("dex", "")).lower() != "raydium":
+                continue
+            pair_address = pool.get("pair_address")
+            payload = pool.get("source_payload")
+            base = payload.get("baseToken") if isinstance(payload, dict) else None
+            quote = payload.get("quoteToken") if isinstance(payload, dict) else None
+            base_mint = base.get("address") if isinstance(base, dict) else None
+            quote_mint = quote.get("address") if isinstance(quote, dict) else None
+            if mint_address not in (base_mint, quote_mint):
+                results.append({
+                    "status": "UNKNOWN", "pool_address": pair_address,
+                    "reason": "DexScreener payload does not establish the expected token pair.",
+                    "dex_label_hint": "raydium",
+                })
+                continue
+            try:
+                record = self.raydium_cpmm_resolver.resolve(
+                    pair_address, (base_mint, quote_mint)
+                )
+            except Exception as exc:
+                record = {
+                    "status": "UNKNOWN", "pool_address": pair_address,
+                    "reason": f"Raydium CPMM resolver failed: {exc}",
+                }
+            # The indexed label is provenance only; the resolver must establish
+            # identity from the owner and decoded on-chain account.
+            record = dict(record) if isinstance(record, dict) else {
+                "status": "UNKNOWN", "pool_address": pair_address,
+                "reason": "Raydium CPMM resolver returned malformed evidence.",
+            }
+            if record.get("status") not in ("RESOLVED", "UNKNOWN"):
+                record = {
+                    "status": "UNKNOWN", "pool_address": pair_address,
+                    "reason": "Raydium CPMM resolver returned an unsupported status.",
+                }
+            lp_mint = record.get("lp_mint_evidence")
+            context_slots = record.get("context_slots")
+            if record.get("status") == "RESOLVED" and isinstance(lp_mint, dict):
+                try:
+                    minimum_slot = max(
+                        value for value in context_slots.values()
+                        if isinstance(value, int) and not isinstance(value, bool)
+                    ) if isinstance(context_slots, dict) else 0
+                    record["lp_holder_distribution"] = self.lp_holder_verifier.enumerate(
+                        lp_mint.get("address"), lp_mint.get("current_supply"),
+                        lp_mint.get("decimals"), min_context_slot=minimum_slot,
+                        token_program=lp_mint.get("account_owner"),
+                        mint_authority=lp_mint.get("mint_authority"),
+                    )
+                except Exception as exc:
+                    record["lp_holder_distribution"] = {
+                        "status": "UNKNOWN",
+                        "reason": f"LP holder verification failed ({type(exc).__name__}).",
+                    }
+            record["dex_label_hint"] = "raydium"
+            results.append(record)
+        return results
 
     @staticmethod
     def _unknown_check(reason: str, source: str) -> dict:
@@ -92,7 +175,13 @@ class TokenSafetyInspector:
                 f"Solana RPC request failed: {exc}"
             ) from exc
 
-        if not isinstance(body, dict) or body.get("error"):
+        if not isinstance(body, dict):
+            raise TokenSafetyInspectorError("Solana RPC response is malformed.")
+        if type(body.get("id")) is not int or body["id"] != payload["id"]:
+            raise TokenSafetyInspectorError(
+                "Solana RPC response ID does not match the request."
+            )
+        if body.get("error") is not None:
             raise TokenSafetyInspectorError("Solana RPC returned an error.")
 
         result = body.get("result")
@@ -134,6 +223,11 @@ class TokenSafetyInspector:
             raise TokenSafetyInspectorError(
                 "RPC response is not a parsed SPL mint account."
             )
+        expected_owner = self.TOKEN_PROGRAM_BY_PARSED_NAME[program]
+        if owner != expected_owner:
+            raise TokenSafetyInspectorError(
+                "Account owner does not match the parsed token program."
+            )
 
         info = parsed.get("info")
         if not isinstance(info, dict):
@@ -143,6 +237,33 @@ class TokenSafetyInspector:
             raise TokenSafetyInspectorError(
                 "Mint authority fields are incomplete."
             )
+
+        # getAccountInfo binds the returned account to the requested pubkey;
+        # some RPC implementations also echo it in parsed metadata. If present,
+        # reject a conflicting identity rather than trusting it.
+        for identity_field in ("mint", "address"):
+            identity = info.get(identity_field, account.get(identity_field))
+            if identity is not None and identity != mint_address:
+                raise TokenSafetyInspectorError(
+                    "RPC parsed account identity does not match the requested mint."
+                )
+
+        supply = info.get("supply")
+        decimals = info.get("decimals")
+        initialized = info.get("isInitialized")
+        if (
+            not isinstance(supply, str)
+            or not supply.isdecimal()
+            or isinstance(decimals, bool)
+            or not isinstance(decimals, int)
+            or not 0 <= decimals <= 255
+            or not isinstance(initialized, bool)
+        ):
+            raise TokenSafetyInspectorError(
+                "Parsed mint account has invalid supply, decimals, or initialization state."
+            )
+        if not initialized:
+            raise TokenSafetyInspectorError("Mint account is not initialized.")
 
         mint_authority = info["mintAuthority"]
         freeze_authority = info["freezeAuthority"]
@@ -165,12 +286,24 @@ class TokenSafetyInspector:
             extensions = []
 
         return {
+            "mint_address": mint_address,
             "mint_authority": mint_authority,
             "freeze_authority": freeze_authority,
             "program": program,
             "owner": owner,
             "slot": slot,
             "commitment": "finalized",
+            "provider": urlparse(self.rpc_url).hostname or "configured Solana RPC",
+            # Keep provider provenance without exposing API keys embedded in
+            # custom RPC URL paths or query strings.
+            "provider_endpoint": (
+                f"{urlparse(self.rpc_url).scheme}://"
+                f"{urlparse(self.rpc_url).hostname or 'configured Solana RPC'}"
+            ),
+            "identity_binding": "request pubkey with matching JSON-RPC response ID",
+            "response_id": body["id"],
+            "supply": supply,
+            "decimals": decimals,
             "extensions": extensions,
         }
 
@@ -245,6 +378,12 @@ class TokenSafetyInspector:
                 reasons.append(
                     f"{name} extension requires additional authority and sellability review."
                 )
+            elif normalized not in TokenSafetyInspector.REVIEWED_TOKEN_2022_EXTENSIONS:
+                if status != "FAIL":
+                    status = "UNKNOWN"
+                reasons.append(
+                    f"Unrecognized Token-2022 extension {name!r} has not been reviewed."
+                )
 
         if not reasons:
             reasons.append("No recognized high-risk Token-2022 extensions were reported.")
@@ -281,11 +420,27 @@ class TokenSafetyInspector:
                 "evidence": result,
             }
 
+        if (
+            result.get("mint_address") != mint_address
+            or report.get("mint") != mint_address
+        ):
+            return {
+                "check": self._unknown_check(
+                    "RugCheck evidence does not identify the requested mint.",
+                    "RugCheck",
+                ),
+                "evidence": None,
+            }
+
         locked_pct = report.get("lpLockedPct")
         evidence = {
             "source": result.get("source"),
+            "provider": result.get("provider", result.get("source")),
+            "provider_url": result.get("provider_url"),
             "mint_address": result.get("mint_address"),
-            "fetched_at": result.get("fetched_at"),
+            "retrieved_at": result.get("retrieved_at", result.get("fetched_at")),
+            "report_timestamp": result.get("report_timestamp"),
+            "report_timestamp_field": result.get("report_timestamp_field"),
             "reported_lp_locked_pct": locked_pct,
             "risks": report.get("risks"),
             "score": report.get("score"),
@@ -304,66 +459,127 @@ class TokenSafetyInspector:
 
     def _get_honeypot_check(self, mint_address: str) -> dict:
         if self.honeypot_provider is None:
-            return self._unknown_check(
+            return {"check": self._unknown_check(
                 "No independent honeypot verification provider is configured.",
                 "none",
-            )
+            ), "evidence": None}
 
         try:
             result = self.honeypot_provider(mint_address)
         except Exception as exc:
-            return self._unknown_check(
+            return {"check": self._unknown_check(
                 f"Honeypot provider failed: {exc}", "configured_provider"
-            )
+            ), "evidence": None}
 
         if not isinstance(result, dict):
-            return self._unknown_check(
+            return {"check": self._unknown_check(
                 "Honeypot provider returned an invalid response.",
                 "configured_provider",
-            )
+            ), "evidence": None}
 
         passed = result.get("passed")
         source = result.get("source")
         reported_mint = result.get("mint_address")
-        checked_at = self._parse_timestamp(result.get("checked_at"))
+        simulation = result.get("simulation")
+        checked_at = self._parse_timestamp(
+            simulation.get("simulated_at") if isinstance(simulation, dict) else None
+        )
+        evidence = None
+
+        def unknown(reason, evidence_record=evidence):
+            return {
+                "check": self._unknown_check(reason, source if isinstance(source, str) else "configured_provider"),
+                "evidence": evidence_record,
+            }
 
         if reported_mint != mint_address:
-            return self._unknown_check(
-                "Provider evidence does not identify the requested mint.",
-                "configured_provider",
-            )
+            return unknown("Provider evidence does not identify the requested mint.")
         if not isinstance(source, str) or not source.strip():
-            return self._unknown_check(
-                "Provider did not identify its evidence source.",
-                "configured_provider",
+            return unknown("Provider did not identify its evidence source.")
+        if result.get("evidence_type") != "solana_transaction_simulation" or not isinstance(simulation, dict):
+            return unknown(
+                "Quote availability or an unstructured provider boolean is not sell simulation evidence."
             )
+        input_amount = simulation.get("input_amount")
+        output_amount = simulation.get("output_amount")
+        slot = simulation.get("context_slot")
+        impact = simulation.get("price_impact_pct")
+        slippage = simulation.get("slippage_pct")
+        route = simulation.get("route")
+        valid_amounts = all(
+            isinstance(value, int) and not isinstance(value, bool) and value > 0
+            for value in (input_amount, output_amount)
+        )
+        valid_slot = isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
+        valid_costs = all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and 0 <= value <= maximum
+            for value, maximum in ((impact, 1.0), (slippage, 3.0))
+        )
+        route_valid = isinstance(route, list) and bool(route)
+        if route_valid:
+            route_valid = all(
+                isinstance(hop, dict)
+                and isinstance(hop.get("input_mint"), str)
+                and isinstance(hop.get("output_mint"), str)
+                and isinstance(hop.get("input_amount"), int)
+                and not isinstance(hop.get("input_amount"), bool)
+                and isinstance(hop.get("output_amount"), int)
+                and not isinstance(hop.get("output_amount"), bool)
+                and hop["input_amount"] > 0 and hop["output_amount"] > 0
+                for hop in route
+            )
+            route_valid = route_valid and route[0].get("input_mint") == mint_address
+            route_valid = route_valid and route[0].get("input_amount") == input_amount
+            route_valid = route_valid and route[-1].get("output_amount") == output_amount
+            route_valid = route_valid and route[-1].get("output_mint") != mint_address
+            route_valid = route_valid and all(
+                route[index]["output_mint"] == route[index + 1]["input_mint"]
+                for index in range(len(route) - 1)
+            )
+        if (
+            simulation.get("provider") != "Solana JSON-RPC simulateTransaction"
+            or simulation.get("commitment") not in ("confirmed", "finalized")
+            or simulation.get("simulation_status") != "SUCCESS"
+            or simulation.get("transaction_signed") is not False
+            or simulation.get("transaction_broadcast") is not False
+            or simulation.get("err") is not None
+            or not valid_slot or not valid_amounts or not valid_costs or not route_valid
+            or not isinstance(simulation.get("logs"), list)
+        ):
+            return unknown("Transaction simulation evidence is missing, malformed, or indicates a failed sell.")
+
+        evidence = {
+            "provider": simulation["provider"],
+            "source": source,
+            "mint_address": mint_address,
+            "input_amount": input_amount,
+            "output_mint": route[-1]["output_mint"],
+            "output_amount": output_amount,
+            "price_impact_pct": impact,
+            "slippage_pct": slippage,
+            "context_slot": slot,
+            "commitment": simulation["commitment"],
+            "simulated_at": simulation.get("simulated_at"),
+            "log_count": len(simulation["logs"]),
+            "transaction_broadcast": False,
+            "limitation": "A representative successful simulation is not a guarantee of future or universal sellability.",
+        }
         if checked_at is None:
-            return self._unknown_check(
-                "Provider did not provide a timezone-aware check timestamp.",
-                source,
-            )
+            return unknown("Provider did not provide a timezone-aware simulation timestamp.", evidence)
 
         age = (datetime.now(timezone.utc) - checked_at).total_seconds()
         if age < -30 or age > self.max_provider_age_seconds:
-            return self._unknown_check(
-                "Honeypot evidence is outside the permitted freshness window.",
-                source,
-            )
+            return unknown("Sell simulation evidence is outside the permitted freshness window.", evidence)
 
         if passed is True:
-            return self._check(
-                True, source, "Provider explicitly passed the requested mint."
-            )
-        if passed is False:
-            return self._check(
-                False, source, "Provider explicitly failed the requested mint."
-            )
+            return {"check": self._check(
+                True, source,
+                f"A representative sell simulated successfully at finalized context slot {slot}; this does not guarantee future or universal sellability.",
+            ), "evidence": evidence}
+        return unknown("Provider did not establish a successful representative sell simulation.", evidence)
 
-        return self._unknown_check(
-            "Provider did not return a literal boolean result.", source
-        )
-
-    def inspect(self, mint_address: str) -> dict:
+    def inspect(self, mint_address: str, pool_inventory: dict | None = None) -> dict:
         RugCheckClient._validate_mint(mint_address)
         checked_at = datetime.now(timezone.utc).isoformat()
 
@@ -385,10 +601,17 @@ class TokenSafetyInspector:
             )
             extension_result = self._assess_extensions(mint)
             rpc_evidence = {
+                "mint_address": mint["mint_address"],
+                "provider": mint["provider"],
+                "provider_endpoint": mint["provider_endpoint"],
+                "identity_binding": mint["identity_binding"],
                 "owner": mint["owner"],
                 "token_program": mint["program"],
                 "slot": mint["slot"],
+                "response_id": mint["response_id"],
                 "commitment": mint["commitment"],
+                "supply": mint["supply"],
+                "decimals": mint["decimals"],
                 "mint_authority": mint["mint_authority"],
                 "freeze_authority": mint["freeze_authority"],
                 "extensions": mint["extensions"],
@@ -408,7 +631,11 @@ class TokenSafetyInspector:
             rpc_evidence = None
 
         lp_result = self._get_lp_evidence(mint_address)
-        honeypot_check = self._get_honeypot_check(mint_address)
+        honeypot_result = self._get_honeypot_check(mint_address)
+        honeypot_check = honeypot_result["check"]
+        raydium_pool_evidence = self._resolve_raydium_inventory(
+            mint_address, pool_inventory
+        )
 
         checks = {
             "mint_authority_revoked": mint_check,
@@ -452,5 +679,8 @@ class TokenSafetyInspector:
                 "solana_rpc": rpc_evidence,
                 "rugcheck": lp_result["evidence"],
                 "token2022_extensions": extension_result,
+                "pool_inventory": pool_inventory,
+                "raydium_cpmm_pools": raydium_pool_evidence,
+                "honeypot_simulation": honeypot_result["evidence"],
             },
         }

@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from market_data.binance_stream import BinanceStreamClient
@@ -137,3 +139,21 @@ def test_rejects_invalid_intervals():
             on_message=receive_event,
             intervals=("2h",),
         )
+
+
+def test_stop_cancels_stream_task_even_before_connection_is_established(stream):
+    started = asyncio.Event()
+
+    async def pending_connection():
+        started.set()
+        await asyncio.Event().wait()
+
+    async def exercise():
+        stream._task = asyncio.create_task(pending_connection())
+        await started.wait()
+        await stream.stop()
+
+    asyncio.run(exercise())
+
+    assert stream._task is None
+    assert stream.is_connected is False

@@ -1,4 +1,5 @@
 .env
+data/nexus_owner_auth.sqlite3*
 .venv/
 pycache/
 *.pyc

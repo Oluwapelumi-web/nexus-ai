@@ -8,7 +8,7 @@ import httpx
 BASE_URL = "https://api.dexscreener.com"
 CHAIN = "solana"
 TIMEOUT = 15.0
-MAX_TOKENS_PER_REQUEST = 30
+MAX_DISCOVERY_TOKENS = 10
 
 
 class TokenDiscoveryError(Exception):
@@ -18,12 +18,16 @@ class TokenDiscoveryError(Exception):
 class TokenDiscoveryAgent:
     """Discovers and normalizes Solana market data from DexScreener."""
 
-    def __init__(self, timeout: float = TIMEOUT):
+    def __init__(self, timeout: float = TIMEOUT, max_tokens: int = MAX_DISCOVERY_TOKENS):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise ValueError("Timeout must be a positive number.")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Timeout must be a positive finite number.")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("Maximum discovery token count must be a positive integer.")
         self.timeout = float(timeout)
+        self.max_tokens = max_tokens
+        self.last_discovery_scope = None
 
     @staticmethod
     def _number(value: Any, field: str, *, required: bool = False):
@@ -81,15 +85,20 @@ class TokenDiscoveryAgent:
         ))
         results = []
 
-        for start in range(0, len(clean), MAX_TOKENS_PER_REQUEST):
-            batch = clean[start:start + MAX_TOKENS_PER_REQUEST]
-            endpoint = f"/tokens/v1/{CHAIN}/" + ",".join(batch)
+        for address in clean:
+            endpoint = f"/token-pairs/v1/{CHAIN}/{address}"
             data = self._get(endpoint)
 
             if not isinstance(data, list):
                 raise TokenDiscoveryError("Unexpected token pair response.")
 
-            results.extend(item for item in data if isinstance(item, dict))
+            if any(not isinstance(item, dict) for item in data):
+                raise TokenDiscoveryError("Malformed token pair response.")
+
+            for item in data:
+                # Keep provider records intact while associating the exact mint
+                # whose dedicated endpoint returned this pool.
+                results.append({**item, "_requested_token_address": address})
 
         return results
 
@@ -162,16 +171,33 @@ class TokenDiscoveryAgent:
                 return None
             return int(number)
 
+        requested_address = pair.get("_requested_token_address")
+        base_matches = requested_address in (None, base["address"])
+        quote_matches = requested_address == quote["address"]
+        if requested_address is not None and not (base_matches or quote_matches):
+            raise TokenDiscoveryError(
+                "Pair does not contain the requested Solana token."
+            )
+        token = quote if quote_matches else base
         return {
             "chain": CHAIN,
             "dex": pair.get("dexId"),
             "pair_address": pair.get("pairAddress"),
-            "token_address": base["address"],
-            "token_name": base.get("name"),
-            "token_symbol": base["symbol"],
+            "token_address": requested_address or base["address"],
+            "token_name": token.get("name"),
+            "token_symbol": token["symbol"],
+            "token_side": "quote" if quote_matches else "base",
             "quote_symbol": quote["symbol"],
             "quote_address": quote["address"],
-            "price_usd": cls._number(pair["priceUsd"], "priceUsd", required=True),
+            # DexScreener priceUsd is the base token's USD price. Do not
+            # report it as the requested mint's price when that mint is quote.
+            "price_usd": (
+                cls._number(pair["priceUsd"], "priceUsd", required=True)
+                if not quote_matches else None
+            ),
+            "base_price_usd": cls._number(
+                pair["priceUsd"], "priceUsd", required=True
+            ),
             "liquidity_usd": cls._number(
                 liquidity["usd"], "liquidity.usd", required=True
             ),
@@ -203,7 +229,10 @@ class TokenDiscoveryAgent:
             "source_timestamp_available": False,
             "discovery_status": "requires_risk_assessment",
             # Retain the provider payload for later audit/debugging.
-            "source_payload": pair.copy(),
+            "source_payload": {
+                key: value for key, value in pair.items()
+                if key != "_requested_token_address"
+            },
         }
 
     def discover(self) -> list[dict]:
@@ -211,20 +240,61 @@ class TokenDiscoveryAgent:
         addresses = list(dict.fromkeys(
             profile["tokenAddress"] for profile in profiles
         ))
+        requested_addresses = addresses[:self.max_tokens]
+        self.last_discovery_scope = {
+            "profile_count": len(addresses),
+            "requested_token_count": len(requested_addresses),
+            "request_limit": self.max_tokens,
+            "truncated": len(addresses) > len(requested_addresses),
+        }
         if not addresses:
             return []
 
-        pairs = self.get_token_pairs(addresses)
-        normalized = []
-        seen_pairs = set()
-
+        # Fetch each mint independently so one provider failure does not erase
+        # valid pools already returned for other requested mints.
+        pairs = []
+        token_pair_failures = {}
+        for address in requested_addresses:
+            try:
+                pairs.extend(self.get_token_pairs([address]))
+            except TokenDiscoveryError as exc:
+                token_pair_failures[address] = {
+                    "status": "UNAVAILABLE",
+                    "reason": f"Pool discovery failed ({type(exc).__name__}).",
+                }
+        self.last_discovery_scope["token_pair_failures"] = token_pair_failures
+        inventories = {}
         for pair in pairs:
+            requested = pair.get("_requested_token_address")
+            if not isinstance(requested, str) or not requested:
+                continue
             if not self.validate_pair(pair):
                 continue
-            pair_address = pair["pairAddress"]
-            if pair_address in seen_pairs:
+            if requested not in (pair["baseToken"]["address"], pair["quoteToken"]["address"]):
                 continue
-            seen_pairs.add(pair_address)
-            normalized.append(self.normalize_pair(pair))
+            inventories.setdefault(requested, {})[pair["pairAddress"]] = (
+                self.normalize_pair({**pair, "_requested_token_address": requested})
+            )
 
-        return normalized
+        return [
+            {
+                "token_address": address,
+                "pool_inventory": {
+                    "source": "DexScreener",
+                    "coverage": "dexscreener_indexed_pools_only",
+                    "coverage_complete": False,
+                    "token_address": address,
+                    "pools": list(pool_map.values()),
+                },
+                "discovery_scope": self.last_discovery_scope,
+                **({
+                    "discovery_status": "PARTIAL",
+                    "discovery_error": token_pair_failures[address]["reason"],
+                } if address in token_pair_failures else {}),
+            }
+            for address, pool_map in (
+                (address, inventories.get(address, {}))
+                for address in requested_addresses
+                if address in inventories or address in token_pair_failures
+            )
+        ]

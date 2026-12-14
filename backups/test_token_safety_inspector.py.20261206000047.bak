@@ -1,0 +1,150 @@
+from agents.token_safety_inspector import TokenSafetyInspector
+
+
+MINT = "So11111111111111111111111111111111111111112"
+
+
+class FakeRugCheck:
+    def __init__(self, locked_pct=100):
+        self.locked_pct = locked_pct
+
+    def get_token_report_summary(self, mint):
+        return {
+            "source": "RugCheck",
+            "mint_address": mint,
+            "fetched_at": "2026-12-05T12:00:00+00:00",
+            "report": {
+                "lpLockedPct": self.locked_pct,
+                "risks": [],
+                "score": 0,
+                "score_normalised": 0,
+            },
+        }
+
+
+def rpc_response(mint_authority=None, freeze_authority=None):
+    return {
+        "result": {
+            "context": {"slot": 123456},
+            "value": {
+                "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                "data": {
+                    "program": "spl-token",
+                    "parsed": {
+                        "type": "mint",
+                        "info": {
+                            "mintAuthority": mint_authority,
+                            "freezeAuthority": freeze_authority,
+                        },
+                    },
+                },
+            },
+        }
+    }
+
+
+def install_rpc(monkeypatch, body):
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return body
+
+    monkeypatch.setattr(
+        "agents.token_safety_inspector.httpx.post",
+        lambda *args, **kwargs: Response(),
+    )
+
+
+def test_revoked_authorities_are_detected_but_honeypot_stays_unknown(
+    monkeypatch,
+):
+    install_rpc(monkeypatch, rpc_response())
+
+    inspector = TokenSafetyInspector(
+        rugcheck_client=FakeRugCheck()
+    )
+    result = inspector.inspect(MINT)
+
+    assert result["mint_authority_revoked"] is True
+    assert result["freeze_authority_revoked"] is True
+    assert result["lp_locked_or_burned"] is True
+    assert result["honeypot_check_passed"] is None
+    assert result["status"] == "UNKNOWN"
+    assert result["execution_safety_verified"] is False
+
+
+def test_active_mint_authority_fails_safety_check(monkeypatch):
+    install_rpc(
+        monkeypatch,
+        rpc_response(
+            mint_authority="SomeAuthority111111111111111111111111111"
+        ),
+    )
+
+    result = TokenSafetyInspector(
+        rugcheck_client=FakeRugCheck()
+    ).inspect(MINT)
+
+    assert result["mint_authority_revoked"] is False
+    assert result["status"] == "FAIL"
+
+
+def test_incomplete_rpc_response_remains_unknown(monkeypatch):
+    install_rpc(
+        monkeypatch,
+        {"result": {"value": None}},
+    )
+
+    result = TokenSafetyInspector(
+        rugcheck_client=FakeRugCheck()
+    ).inspect(MINT)
+
+    assert result["mint_authority_revoked"] is None
+    assert result["freeze_authority_revoked"] is None
+    assert result["status"] == "UNKNOWN"
+
+
+def test_partial_lp_lock_does_not_pass(monkeypatch):
+    install_rpc(monkeypatch, rpc_response())
+
+    result = TokenSafetyInspector(
+        rugcheck_client=FakeRugCheck(locked_pct=75)
+    ).inspect(MINT)
+
+    assert result["lp_locked_or_burned"] is False
+    assert result["status"] == "FAIL"
+
+
+def test_missing_honeypot_provider_never_passes(monkeypatch):
+    install_rpc(monkeypatch, rpc_response())
+
+    result = TokenSafetyInspector(
+        rugcheck_client=FakeRugCheck()
+    ).inspect(MINT)
+
+    assert result["honeypot_check_passed"] is None
+    assert result["checks"]["honeypot_check_passed"]["status"] == "UNKNOWN"
+
+
+def test_explicit_honeypot_provider_evidence_is_recorded(monkeypatch):
+    install_rpc(monkeypatch, rpc_response())
+
+    def provider(mint):
+        return {
+            "passed": True,
+            "source": "independent-test-provider",
+        }
+
+    result = TokenSafetyInspector(
+        rugcheck_client=FakeRugCheck(),
+        honeypot_provider=provider,
+    ).inspect(MINT)
+
+    assert result["honeypot_check_passed"] is True
+    assert result["checks"]["honeypot_check_passed"]["source"] == (
+        "independent-test-provider"
+    )
+    assert result["status"] == "PASS"
+    assert result["execution_safety_verified"] is True

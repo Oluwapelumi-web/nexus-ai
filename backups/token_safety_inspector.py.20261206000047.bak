@@ -1,0 +1,358 @@
+from datetime import datetime, timezone
+import math
+from typing import Callable
+
+import httpx
+
+from config.settings import settings
+from market_data.rugcheck_client import (
+    RugCheckAPIError,
+    RugCheckClient,
+)
+
+
+class TokenSafetyInspectorError(Exception):
+    pass
+
+
+class TokenSafetyInspector:
+    """
+    Collects evidence for the four checks required by RiskCommand.
+
+    UNKNOWN is deliberately preserved when a source cannot establish
+    a result. Missing evidence is never converted into a passing result.
+
+    A honeypot provider may be injected, but no default provider is
+    assumed to exist.
+    """
+
+    TOKEN_PROGRAMS = {
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    }
+
+    def __init__(
+        self,
+        rpc_url: str | None = None,
+        rugcheck_client=None,
+        honeypot_provider: Callable | None = None,
+        timeout: float = 12.0,
+    ):
+        self.rpc_url = rpc_url or settings.solana_rpc_url
+        self.rugcheck = rugcheck_client or RugCheckClient(
+            timeout=timeout
+        )
+        self.honeypot_provider = honeypot_provider
+        self.timeout = timeout
+
+    @staticmethod
+    def _unknown_check(reason: str, source: str) -> dict:
+        return {
+            "value": None,
+            "status": "UNKNOWN",
+            "source": source,
+            "reason": reason,
+        }
+
+    @staticmethod
+    def _check(value: bool, source: str, reason: str) -> dict:
+        return {
+            "value": value,
+            "status": "PASS" if value else "FAIL",
+            "source": source,
+            "reason": reason,
+        }
+
+    def _get_mint_authorities(self, mint_address: str) -> dict:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getAccountInfo",
+            "params": [
+                mint_address,
+                {
+                    "encoding": "jsonParsed",
+                    "commitment": "finalized",
+                },
+            ],
+        }
+
+        try:
+            response = httpx.post(
+                self.rpc_url,
+                json=payload,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise TokenSafetyInspectorError(
+                f"Solana RPC request failed: {exc}"
+            ) from exc
+
+        if not isinstance(body, dict) or body.get("error"):
+            raise TokenSafetyInspectorError(
+                "Solana RPC returned an error."
+            )
+
+        result = body.get("result")
+        if not isinstance(result, dict):
+            raise TokenSafetyInspectorError(
+                "Solana RPC response has no result."
+            )
+
+        context = result.get("context")
+        slot = context.get("slot") if isinstance(context, dict) else None
+
+        account = result.get("value")
+        if not isinstance(account, dict):
+            raise TokenSafetyInspectorError(
+                "Mint account does not exist or is unavailable."
+            )
+
+        owner = account.get("owner")
+        if owner not in self.TOKEN_PROGRAMS:
+            raise TokenSafetyInspectorError(
+                "Account is not owned by a recognized Solana token program."
+            )
+
+        data = account.get("data")
+        if not isinstance(data, dict):
+            raise TokenSafetyInspectorError(
+                "RPC did not return parsed mint-account data."
+            )
+
+        program = data.get("program")
+        parsed = data.get("parsed")
+
+        if (
+            program not in ("spl-token", "spl-token-2022")
+            or not isinstance(parsed, dict)
+            or parsed.get("type") != "mint"
+        ):
+            raise TokenSafetyInspectorError(
+                "RPC response is not a parsed SPL mint account."
+            )
+
+        info = parsed.get("info")
+        if not isinstance(info, dict):
+            raise TokenSafetyInspectorError(
+                "Parsed mint account has no authority information."
+            )
+
+        if "mintAuthority" not in info or "freezeAuthority" not in info:
+            raise TokenSafetyInspectorError(
+                "Mint authority fields are incomplete."
+            )
+
+        mint_authority = info["mintAuthority"]
+        freeze_authority = info["freezeAuthority"]
+
+        if mint_authority is not None and not isinstance(
+            mint_authority, str
+        ):
+            raise TokenSafetyInspectorError(
+                "Mint authority has an invalid format."
+            )
+
+        if freeze_authority is not None and not isinstance(
+            freeze_authority, str
+        ):
+            raise TokenSafetyInspectorError(
+                "Freeze authority has an invalid format."
+            )
+
+        return {
+            "mint_authority": mint_authority,
+            "freeze_authority": freeze_authority,
+            "program": program,
+            "owner": owner,
+            "slot": slot,
+            "commitment": "finalized",
+        }
+
+    def _get_lp_evidence(self, mint_address: str) -> dict:
+        try:
+            result = self.rugcheck.get_token_report_summary(
+                mint_address
+            )
+        except (RugCheckAPIError, Exception) as exc:
+            return {
+                "check": self._unknown_check(
+                    str(exc),
+                    "RugCheck",
+                ),
+                "evidence": None,
+            }
+
+        report = result.get("report")
+        if not isinstance(report, dict):
+            return {
+                "check": self._unknown_check(
+                    "Report body is unavailable.",
+                    "RugCheck",
+                ),
+                "evidence": result,
+            }
+
+        locked_pct = report.get("lpLockedPct")
+
+        if (
+            isinstance(locked_pct, bool)
+            or not isinstance(locked_pct, (int, float))
+            or not math.isfinite(locked_pct)
+            or not 0 <= locked_pct <= 100
+        ):
+            check = self._unknown_check(
+                "RugCheck did not provide a valid LP locked percentage.",
+                "RugCheck",
+            )
+        elif locked_pct == 100:
+            check = self._check(
+                True,
+                "RugCheck",
+                "RugCheck reports 100% of liquidity locked.",
+            )
+        else:
+            check = self._check(
+                False,
+                "RugCheck",
+                f"RugCheck reports {locked_pct}% of liquidity locked; "
+                "full lock or burn was not established.",
+            )
+
+        return {
+            "check": check,
+            "evidence": {
+                "source": result.get("source"),
+                "fetched_at": result.get("fetched_at"),
+                "lp_locked_pct": locked_pct,
+                "risks": report.get("risks"),
+                "score": report.get("score"),
+                "score_normalised": report.get("score_normalised"),
+            },
+        }
+
+    def _get_honeypot_check(self, mint_address: str) -> dict:
+        if self.honeypot_provider is None:
+            return self._unknown_check(
+                "No independent honeypot verification provider is configured.",
+                "none",
+            )
+
+        try:
+            result = self.honeypot_provider(mint_address)
+        except Exception as exc:
+            return self._unknown_check(
+                f"Honeypot provider failed: {exc}",
+                "configured_provider",
+            )
+
+        if not isinstance(result, dict):
+            return self._unknown_check(
+                "Honeypot provider returned an invalid response.",
+                "configured_provider",
+            )
+
+        passed = result.get("passed")
+        source = result.get("source")
+
+        if passed is True and isinstance(source, str) and source.strip():
+            return self._check(
+                True,
+                source,
+                "Configured provider explicitly passed the honeypot check.",
+            )
+
+        if passed is False and isinstance(source, str) and source.strip():
+            return self._check(
+                False,
+                source,
+                "Configured provider explicitly failed the honeypot check.",
+            )
+
+        return self._unknown_check(
+            "Provider did not return a sourced boolean result.",
+            "configured_provider",
+        )
+
+    def inspect(self, mint_address: str) -> dict:
+        RugCheckClient._validate_mint(mint_address)
+
+        checked_at = datetime.now(timezone.utc).isoformat()
+
+        try:
+            mint = self._get_mint_authorities(mint_address)
+
+            mint_check = self._check(
+                mint["mint_authority"] is None,
+                "Solana RPC getAccountInfo",
+                (
+                    "Mint authority is revoked."
+                    if mint["mint_authority"] is None
+                    else "Mint authority is still assigned."
+                ),
+            )
+
+            freeze_check = self._check(
+                mint["freeze_authority"] is None,
+                "Solana RPC getAccountInfo",
+                (
+                    "Freeze authority is revoked."
+                    if mint["freeze_authority"] is None
+                    else "Freeze authority is still assigned."
+                ),
+            )
+
+            rpc_evidence = {
+                "owner": mint["owner"],
+                "token_program": mint["program"],
+                "slot": mint["slot"],
+                "commitment": mint["commitment"],
+                "mint_authority": mint["mint_authority"],
+                "freeze_authority": mint["freeze_authority"],
+            }
+
+        except TokenSafetyInspectorError as exc:
+            mint_check = self._unknown_check(
+                str(exc), "Solana RPC getAccountInfo"
+            )
+            freeze_check = self._unknown_check(
+                str(exc), "Solana RPC getAccountInfo"
+            )
+            rpc_evidence = None
+
+        lp_result = self._get_lp_evidence(mint_address)
+        honeypot_check = self._get_honeypot_check(mint_address)
+
+        checks = {
+            "mint_authority_revoked": mint_check,
+            "freeze_authority_revoked": freeze_check,
+            "lp_locked_or_burned": lp_result["check"],
+            "honeypot_check_passed": honeypot_check,
+        }
+
+        values = [item["value"] for item in checks.values()]
+
+        if any(value is False for value in values):
+            status = "FAIL"
+        elif any(value is None for value in values):
+            status = "UNKNOWN"
+        else:
+            status = "PASS"
+
+        return {
+            "token_address": mint_address,
+            "checked_at": checked_at,
+            "status": status,
+            "execution_safety_verified": status == "PASS",
+            "mint_authority_revoked": mint_check["value"],
+            "freeze_authority_revoked": freeze_check["value"],
+            "lp_locked_or_burned": lp_result["check"]["value"],
+            "honeypot_check_passed": honeypot_check["value"],
+            "checks": checks,
+            "evidence": {
+                "solana_rpc": rpc_evidence,
+                "rugcheck": lp_result["evidence"],
+            },
+        }

@@ -296,6 +296,24 @@ def test_close_position_creates_sell_order_and_realized_pnl():
     assert executor.get_portfolio()["open_position_count"] == 0
 
 
+def test_entry_and_close_orders_link_originating_and_closing_cycle_ids():
+    executor = make_executor()
+    entry = executor.execute_entry(
+        make_approval(), make_market(), "entry-cycle-linked", NOW,
+        cycle_id="cycle-entry",
+    )
+    closed = executor.close_position(
+        entry["position"]["position_id"], make_market(price_usd=1.1),
+        "exit-cycle-linked", NOW, cycle_id="cycle-exit",
+    )
+
+    assert entry["order"]["cycle_id"] == "cycle-entry"
+    assert entry["position"]["cycle_id"] == "cycle-entry"
+    assert closed["order"]["cycle_id"] == "cycle-exit"
+    assert closed["order"]["originating_cycle_id"] == "cycle-entry"
+    assert closed["position"]["closed_by_cycle_id"] == "cycle-exit"
+
+
 def test_close_uses_adverse_slippage_for_sell():
     executor, entry = open_position()
 

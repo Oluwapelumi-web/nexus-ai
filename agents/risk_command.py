@@ -19,6 +19,7 @@ class RiskConfig:
 
     max_pool_liquidity_fraction: float = 0.01
     max_slippage_pct: float = 3.0
+    max_price_impact_pct: float = 1.0
     max_entry_price_drift_pct: float = 2.0
 
     minimum_strategy_score: float = 50.0
@@ -33,6 +34,7 @@ class RiskConfig:
             "max_total_exposure_pct",
             "max_daily_loss_pct",
             "max_slippage_pct",
+            "max_price_impact_pct",
             "max_entry_price_drift_pct",
             "minimum_strategy_score",
         )
@@ -407,6 +409,10 @@ class RiskCommand:
             market.get("slippage_pct"),
             "market.slippage_pct",
         )
+        price_impact = self._number(
+            market.get("price_impact_pct"),
+            "market.price_impact_pct",
+        )
 
         reference_price = self._number(
             signal.get("reference_price_usd"),
@@ -428,6 +434,9 @@ class RiskCommand:
 
         if slippage > self.config.max_slippage_pct:
             reasons.append("slippage_above_limit")
+
+        if abs(price_impact) > self.config.max_price_impact_pct:
+            reasons.append("price_impact_above_limit")
 
         price_drift_pct = (
             abs(entry_price - reference_price)
@@ -618,6 +627,9 @@ class RiskCommand:
                     ),
                     "max_slippage_pct": (
                         self.config.max_slippage_pct
+                    ),
+                    "max_price_impact_pct": (
+                        self.config.max_price_impact_pct
                     ),
                 },
                 "market_observed_at": market_time.isoformat(),

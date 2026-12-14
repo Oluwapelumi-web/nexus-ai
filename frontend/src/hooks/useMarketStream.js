@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react'
 
 export default function useMarketStream() {
   const [marketData, setMarketData] = useState({})
-  const [candles, setCandles] = useState([])
+  const [candlesBySymbol, setCandlesBySymbol] = useState({})
+  const [lastEventTime, setLastEventTime] = useState(null)
   const [connectionStatus, setConnectionStatus] = useState('connecting')
 
   useEffect(() => {
@@ -33,24 +34,26 @@ export default function useMarketStream() {
               ...current,
               [event.symbol]: event,
             }))
+            setLastEventTime(event.event_time)
             setConnectionStatus('live')
           }
 
-          if (
-            event.type === 'kline' &&
-            event.symbol === 'BTCUSDT' &&
-            event.interval === '1m'
-          ) {
-            setCandles((current) => {
+          if (event.type === 'kline' && event.interval === '1m') {
+            setCandlesBySymbol((currentBySymbol) => {
+              const current = currentBySymbol[event.symbol] ?? []
               const updated = [
                 ...current.filter((item) => item.time !== event.candle.time),
                 event.candle,
               ]
 
-              return updated
-                .sort((a, b) => a.time - b.time)
-                .slice(-300)
+              return {
+                ...currentBySymbol,
+                [event.symbol]: updated
+                  .sort((a, b) => a.time - b.time)
+                  .slice(-300),
+              }
             })
+            setLastEventTime(event.event_time)
             setConnectionStatus('live')
           }
         } catch {
@@ -80,5 +83,11 @@ export default function useMarketStream() {
     }
   }, [])
 
-  return { marketData, candles, connectionStatus }
+  return {
+    marketData,
+    candlesBySymbol,
+    candles: candlesBySymbol.BTCUSDT ?? [],
+    lastEventTime,
+    connectionStatus,
+  }
 }

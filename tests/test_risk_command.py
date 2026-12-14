@@ -65,6 +65,7 @@ def make_inputs(**overrides):
         "price_usd": 0.01,
         "liquidity_usd": 100000,
         "slippage_pct": 1.0,
+        "price_impact_pct": 0.25,
         "observed_at": NOW,
     }
 
@@ -97,6 +98,23 @@ def test_valid_trade_is_approved_but_not_execution_authorized():
     assert result["decision"] == "APPROVE"
     assert result["approved"] is True
     assert result["execution_authorized"] is False
+
+
+def test_price_impact_above_configured_limit_is_rejected():
+    result = evaluate({"market": {"price_impact_pct": 1.01}})
+    assert result["decision"] == "REJECT"
+    assert "price_impact_above_limit" in result["reasons"]
+
+
+def test_implausibly_large_negative_price_impact_is_rejected():
+    result = evaluate({"market": {"price_impact_pct": -1.01}})
+    assert result["decision"] == "REJECT"
+    assert "price_impact_above_limit" in result["reasons"]
+
+
+def test_missing_price_impact_is_invalid_market_evidence():
+    with pytest.raises(RiskCommandError, match="market.price_impact_pct"):
+        evaluate({"market": {"price_impact_pct": None}})
 
 
 def test_position_sizing_respects_risk_budget():

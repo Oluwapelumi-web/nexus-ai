@@ -1,0 +1,147 @@
+from agents.token_discovery import TokenDiscoveryAgent
+
+def test_validate_pair_accepts_valid_solana_pair():
+    pair = {
+    "chainId": "solana",
+    "baseToken": {
+    "address": "TOKEN123",
+    "name": "Example Token",
+    "symbol": "EXAMPLE",
+    },
+    "quoteToken": {
+    "address": "USDC123",
+    "symbol": "USDC",
+    },
+    "liquidity": {
+    "usd": 50000,
+    },
+    }
+
+    assert TokenDiscoveryAgent.validate_pair(pair) is True
+def test_validate_pair_rejects_wrong_chain():
+    pair = {
+    "chainId": "ethereum",
+    "baseToken": {
+    "address": "TOKEN123",
+    "symbol": "EXAMPLE",
+    },
+    "quoteToken": {
+    "address": "USDC123",
+    "symbol": "USDC",
+    },
+    "liquidity": {
+    "usd": 50000,
+    },
+    }
+
+    assert TokenDiscoveryAgent.validate_pair(pair) is False
+def test_validate_pair_rejects_missing_liquidity():
+    pair = {
+    "chainId": "solana",
+    "baseToken": {
+    "address": "TOKEN123",
+    "symbol": "EXAMPLE",
+    },
+    "quoteToken": {
+    "address": "USDC123",
+    "symbol": "USDC",
+    },
+    }
+
+    assert TokenDiscoveryAgent.validate_pair(pair) is False
+def test_normalize_pair_returns_expected_fields():
+    pair = {
+    "chainId": "solana",
+    "dexId": "raydium",
+    "pairAddress": "PAIR123",
+    "baseToken": {
+    "address": "TOKEN123",
+    "name": "Example Token",
+    "symbol": "EXAMPLE",
+    },
+    "quoteToken": {
+    "symbol": "USDC",
+    },
+    "priceUsd": "0.25",
+    "liquidity": {
+    "usd": 50000,
+    },
+    "volume": {
+    "h24": 10000,
+    },
+    "marketCap": 250000,
+    "pairCreatedAt": 1700000000000,
+    "url": "https://dexscreener.com/solana/PAIR123",
+    }
+
+    result = TokenDiscoveryAgent.normalize_pair(pair)
+
+    assert result["chain"] == "solana"
+    assert result["token_symbol"] == "EXAMPLE"
+    assert result["quote_symbol"] == "USDC"
+    assert result["price_usd"] == "0.25"
+    assert result["liquidity_usd"] == 50000
+    assert result["volume_24h_usd"] == 10000
+    assert result["discovery_status"] == "requires_risk_assessment"
+
+def test_agent_initializes_default_timeout():
+    agent = TokenDiscoveryAgent()
+    assert agent.timeout == 15.0
+
+
+def test_agent_accepts_custom_timeout():
+    agent = TokenDiscoveryAgent(timeout=5.0)
+    assert agent.timeout == 5.0
+
+def test_normalize_pair_includes_quote_address():
+    pair = {
+    "chainId": "solana",
+    "baseToken": {
+    "address": "TOKEN123",
+    "symbol": "EXAMPLE",
+    },
+    "quoteToken": {
+    "address": "USDC_ADDRESS",
+    "symbol": "USDC",
+    },
+    "liquidity": {"usd": 50000},
+    }
+
+    result = TokenDiscoveryAgent.normalize_pair(pair)
+
+    assert result["quote_address"] == "USDC_ADDRESS"
+
+
+def test_normalize_pair_includes_strategy_momentum_data():
+    pair = {
+        "chainId": "solana",
+        "baseToken": {
+            "address": "TOKEN123",
+            "symbol": "EXAMPLE",
+        },
+        "quoteToken": {
+            "address": "USDC123",
+            "symbol": "USDC",
+        },
+        "liquidity": {"usd": 50000},
+        "volume": {"h24": 20000},
+        "priceChange": {
+            "h1": 8.5,
+            "h6": 15.0,
+            "h24": 40.0,
+        },
+        "txns": {
+            "h1": {"buys": 120, "sells": 60},
+            "h24": {"buys": 500, "sells": 300},
+        },
+    }
+
+    result = TokenDiscoveryAgent.normalize_pair(pair)
+
+    assert result["price_change_1h_pct"] == 8.5
+    assert result["price_change_6h_pct"] == 15.0
+    assert result["price_change_24h_pct"] == 40.0
+    assert result["buys_1h"] == 120
+    assert result["sells_1h"] == 60
+    assert result["buys_24h"] == 500
+    assert result["sells_24h"] == 300

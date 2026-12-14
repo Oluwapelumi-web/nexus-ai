@@ -55,7 +55,10 @@ st.divider()
 
 col1, col2, col3 = st.columns(3)
 
-col1.metric("Paper Balance", f"${settings.starting_balance:,.2f}")
+col1.metric(
+    "Configured Paper Starting Balance",
+    f"${settings.paper_starting_balance:,.2f}",
+)
 col2.metric("Trading Mode", settings.trading_mode.upper())
 col3.metric("Live Trading", "DISABLED")
 

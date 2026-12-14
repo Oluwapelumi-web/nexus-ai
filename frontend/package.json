@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
+    "test": "node --test src/dashboardLogic.test.js src/api/dashboardApi.test.js src/api/ownerApi.test.js src/api/customerApi.test.js src/api/marketApi.test.js src/telegramLink.test.js vite.config.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

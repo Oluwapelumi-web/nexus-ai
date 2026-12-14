@@ -1,0 +1,65 @@
+from datetime import datetime, timezone
+
+import httpx
+
+
+class RugCheckAPIError(Exception):
+    pass
+
+
+class RugCheckClient:
+    BASE_URL = "https://api.rugcheck.xyz/v1"
+
+    def __init__(self, timeout: float = 12.0):
+        self.timeout = timeout
+
+    @staticmethod
+    def _validate_mint(mint_address: str) -> None:
+        alphabet = set(
+            "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        )
+        if (
+            not isinstance(mint_address, str)
+            or not 32 <= len(mint_address) <= 44
+            or any(char not in alphabet for char in mint_address)
+        ):
+            raise RugCheckAPIError("Invalid Solana mint address.")
+
+    def get_token_report_summary(self, mint_address: str) -> dict:
+        self._validate_mint(mint_address)
+
+        url = (
+            f"{self.BASE_URL}/tokens/"
+            f"{mint_address}/report/summary"
+        )
+
+        try:
+            response = httpx.get(
+                url,
+                headers={"accept": "application/json"},
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise RugCheckAPIError(
+                f"RugCheck request failed: {exc}"
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise RugCheckAPIError(
+                "RugCheck returned an invalid report."
+            )
+
+        risks = payload.get("risks")
+        if risks is not None and not isinstance(risks, list):
+            raise RugCheckAPIError(
+                "RugCheck returned an invalid risks field."
+            )
+
+        return {
+            "source": "RugCheck",
+            "mint_address": mint_address,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "report": payload,
+        }
